@@ -7,7 +7,9 @@
 // feed_* is called on the UDP thread, decide() on the game thread (every 0.2 s). All times are seconds on one clock the caller passes in.
 //
 // What it does (races only, nothing before the lights go out):
-//   incident     a collision, a retirement or a car stopped on track: cut after a short reaction delay, interrupts almost anything
+//   incident     a crash (a collision after which a car lost most of its speed or 3+ places), a retirement or a car stopped on
+//                track: cut after a short reaction delay, interrupts almost anything, any position
+//   contact      a light touch (the game reports every one as a collision): only inside the preset's positions, ranked like a pass
 //   pit stop     the leaders' stops (top 6) cut away from a fight; the others only when nothing else is going on
 //   overtake     show the car that made the pass for 10 s (a pass is only shown if the current shot is over within 10 s); the same pair is not shown again for 90 s
 //   battle       a car within 0.7 s of the one in front (kept up to 1.5 s); stays while the fight lasts, dropped when it is stale
@@ -46,7 +48,7 @@ namespace tvd {
 
 constexpr int MAXC = 24;
 
-enum class Kind { none, quiet, pit_other, battle, overtake, pit_front, start, last_lap, finish, incident, q_fly, q_line, q_purple };
+enum class Kind { none, quiet, pit_other, battle, overtake, pit_front, start, last_lap, finish, incident, q_fly, q_line, q_purple, contact };
 
 inline int prio(Kind k)
 {
@@ -63,6 +65,7 @@ inline int prio(Kind k)
     case Kind::q_fly: return 2;
     case Kind::q_line: return 5;
     case Kind::q_purple: return 6;
+    case Kind::contact: return 4;
     default: return 0;
     }
 }
@@ -82,6 +85,7 @@ inline const char *kind_name(Kind k)
     case Kind::q_fly: return "flying lap";
     case Kind::q_line: return "finish line";
     case Kind::q_purple: return "purple";
+    case Kind::contact: return "contact";
     default: return "-";
     }
 }
@@ -106,11 +110,11 @@ public:
         // F1 24/25 numbering: 15, 16, 17 = Race, Race 2, Race 3. 1..14 and 18 are practice, qualifying, shootouts and time trial.
         bool known_other = (type >= 1 && type <= 14) || type == 18;
         bool race = !known_other;
-        bool quali = type >= 5 && type <= 14;   // qualifying 5-9, sprint shootout 10-14
+        bool quali = type >= 1 && type <= 14;   // flying laps: practice 1-4, qualifying 5-9, sprint shootout 10-14
         if (type != session_type_ || laps != total_laps_ || race != race_ || quali != quali_) {
             char b[200];
             snprintf(b, sizeof b, "session packet: type %d (%s), total laps %d, paused %d", type,
-                     race ? "race" : quali ? "qualifying: flying-lap director" : "not a race: director idle", laps, paused ? 1 : 0);
+                     race ? "race" : quali ? (type <= 4 ? "practice: flying-lap director" : "qualifying: flying-lap director") : "not a race: director idle", laps, paused ? 1 : 0);
             logs_.push_back(b);
         }
         if (type != session_type_)
@@ -188,7 +192,7 @@ public:
             rtmt_.push_back({t, a, 255, false});
         else if (!std::strcmp(code, "LGOT")) {
             // lights out = a (new) race start: forget the last race's shots, cooldowns, events and the finish
-            ovtk_.clear(), coll_.clear(), rtmt_.clear();
+            ovtk_.clear(), coll_.clear(), rtmt_.clear(), checks_.clear(), touch_.clear();
             lights_out_ = t;
             chequered_ = false, chequered_t_ = 0, winner_ = -1, ll_start_ = 0, max_lap_ = 0;
             cur_ = -1, kind_ = Kind::none, last_req_ = -1, paused_until_ = 0;
@@ -252,7 +256,7 @@ public:
             c = Car{};
         cars_n_ = 0;
         max_lap_ = 0;
-        ovtk_.clear(), coll_.clear(), rtmt_.clear();
+        ovtk_.clear(), coll_.clear(), rtmt_.clear(), checks_.clear(), touch_.clear();
         lights_out_ = 0;
         chequered_ = false, chequered_t_ = 0, winner_ = -1;
         cur_ = -1, kind_ = Kind::none, since_ = 0, last_req_ = -1, req_t_ = 0, paused_until_ = 0, seen_follow_ = -1;
@@ -281,6 +285,14 @@ public:
         cur_ = car, kind_ = Kind::quiet, since_ = t, last_req_ = car, req_t_ = t, seen_follow_ = car;
     }
 
+    // a short wait on a car we moved to for the viewer (the island's news key): `secs` instead of the 60 s of a manual change
+    void hold(int car, double t, double secs)
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        cur_ = car, kind_ = Kind::quiet, since_ = t, last_req_ = car, req_t_ = t, seen_follow_ = car;
+        paused_until_ = t + secs;
+    }
+
     std::vector<std::string> take_logs()
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -294,6 +306,13 @@ public:
     {
         std::lock_guard<std::mutex> g(mu_);
         return t < paused_until_ ? paused_until_ - t : 0.0;
+    }
+
+    // the session packet said this is not a race (practice, qualifying, time trial); false while no session packet has been seen
+    bool non_race()
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        return session_type_ != 0 && !race_;
     }
 
     // the viewer asked it to carry on (the web panel's Resume)
@@ -323,7 +342,10 @@ public:
         // ignored does not count (the followed car did not change).
         if (following >= 0) {
             bool ours = following == last_req_ && t - req_t_ < 8.0;
-            if (seen_follow_ >= 0 && following != seen_follow_ && !ours) {
+            // the game moves the camera off a car that retired or went into the pit lane by itself: not the viewer's change
+            // (2026-11-26 log: car 5 retired, 1 s later "you changed the camera")
+            bool left_out = seen_follow_ >= 0 && seen_follow_ < cars_n_ && (cars_[seen_follow_].result != 2 || cars_[seen_follow_].pit != 0 || !valid(seen_follow_));
+            if (seen_follow_ >= 0 && following != seen_follow_ && !ours && !left_out) {
                 paused_until_ = t + user_pause_;
                 last_req_ = -1, cur_ = -1, kind_ = Kind::none;
                 seen_follow_ = following;
@@ -380,6 +402,7 @@ public:
             }
             switch (kind_) {
             case Kind::overtake: ended = age >= ovt_len_; break;
+            case Kind::contact: ended = age >= 8.0; break;
             case Kind::incident: ended = age >= 9.0; break;
             case Kind::start: ended = age >= 10.0; break;      // the rotation of the leaders moves on every 10 s
             case Kind::quiet: ended = age >= quiet_len_; break;
@@ -457,9 +480,22 @@ public:
             if (e.used || t - e.t > ovt_win_) {
                 continue;
             }
-            if (pair_cd_[pair_key(e.a, e.b)] > t || !racing(e.a) || !inrange(e.a) || lapped(e.a) || lapped(e.b))
+            // the passed car must be racing too: at the start every car "passed" your car parked in its garage (2026-11-26 log); and
+            // outside "every action" only passes in the battle zone (Broadcast hopped to P17 / P18 passes every 12 s)
+            if (pair_cd_[pair_key(e.a, e.b)] > t || !racing(e.a) || !racing(e.b) || !inrange(e.a) || lapped(e.a) || lapped(e.b) ||
+                cars_[e.a].pos > battle_top_)
                 continue;
             offer(e.a, Kind::overtake, "P" + std::to_string(cars_[e.a].pos) + " passed car " + std::to_string(e.b));
+        }
+        // light contact: only inside the preset's positions (the top 10 in Top 10, the battle zone otherwise), never a lapped car
+        for (auto &e : touch_) {
+            if (e.used || t - e.t > 6.0)
+                continue;
+            int lim = top_n_ > 0 ? top_n_ : battle_top_;
+            bool in = racing(e.a) && cars_[e.a].pos >= 1 && cars_[e.a].pos <= lim && inrange(e.a);
+            if (!in || lapped(e.a) || (e.b >= 0 && lapped(e.b)) || pair_cd_[pair_key(e.a, e.b)] > t)
+                continue;
+            offer(e.a, Kind::contact, "P" + std::to_string(cars_[e.a].pos) + " touched car " + std::to_string(e.b));
         }
         // battles
         bool chaos = (leader >= 0 && cars_[leader].lap <= 1 && lights_out_ > 0 && t - lights_out_ >= 30.0) || chequered_;
@@ -566,6 +602,12 @@ public:
                 if (e.a == best.car && !e.used && t - e.t <= ovt_win_) {
                     e.used = true;
                     pair_cd_[pair_key(e.a, e.b)] = t + 90.0;
+                }
+        } else if (best.kind == Kind::contact) {
+            for (auto &e : touch_)
+                if (e.a == best.car && !e.used) {
+                    e.used = true;
+                    pair_cd_[pair_key(e.a, e.b)] = t + 60.0;
                 }
         } else if (best.kind == Kind::pit_front || best.kind == Kind::pit_other) {
             pit_cd_[best.car] = t + 60.0;
@@ -687,8 +729,36 @@ private:
             return -1;
         };
         auto rank = [&](int c) { return cars_[c].pos > 0 ? int(cars_[c].pos) : 99; };
+        auto on_track = [&](int c) { return ok(c) && cars_[c].pit == 0 && cars_[c].status >= 1 && cars_[c].status <= 4; };
+        // Q1 / SQ1 keep 10 + half of the rest, Q2 / SQ2 keep 10; a car beyond that is in the drop zone (0 = no drop zone)
+        int seen = 0;
+        for (int i = 0; i < cars_n_; i++)
+            seen += cars_[i].seen ? 1 : 0;
+        int cut = session_type_ == 5 || session_type_ == 10 ? 10 + (seen - 10) / 2 : session_type_ == 6 || session_type_ == 11 ? 10 : 0;
+        auto contender = [&](int c) { return rank(c) <= 3 || (cut > 0 && rank(c) > cut && rank(c) < 99); };
 
         quali_update(t);
+        if (t - q_log_t_ >= 10.0) {   // what the director sees, for the log
+            q_log_t_ = t;
+            int st[6] = {0, 0, 0, 0, 0, 0}, in_pit = 0, usable = 0;
+            std::string fl;
+            for (int i = 0; i < cars_n_; i++) {
+                if (!cars_[i].seen)
+                    continue;
+                st[std::min<int>(cars_[i].status, 5)]++;
+                in_pit += cars_[i].pit != 0;
+                usable += ok(i) ? 1 : 0;
+                if (cars_[i].status == 1 && fl.size() < 120) {
+                    char b[48];
+                    snprintf(b, sizeof b, " [car %d P%d pit%d s%d %.0f%%%s]", i, cars_[i].pos, cars_[i].pit, cars_[i].sector + 1, frac(i) * 100.0f, ok(i) ? "" : " NOT SHOWABLE");
+                    fl += b;
+                }
+            }
+            char b[300];
+            snprintf(b, sizeof b, "qualifying view: driver status garage %d, flying %d, in lap %d, out lap %d, on track %d | %d in the pit lane | %d showable | track %.0f m |%s",
+                     st[0], st[1], st[2], st[3], st[4], in_pit, usable, track_len_, fl.empty() ? " no flying lap" : fl.c_str());
+            logs_.push_back(b);
+        }
         track(t, ok, by_pos);   // collisions and retirements (the "stopped on the track" part needs a race start, so it stays off)
 
         // ---- is the current shot over? ----
@@ -705,6 +775,7 @@ private:
                 break;
             }
             case Kind::q_fly: ended = age >= 25.0 || (!flying(cur_) && age >= 3.0); break;
+            case Kind::quiet: ended = age >= 20.0 || !on_track(cur_); break;
             default: ended = true;
             }
             if (!cur_ok)
@@ -728,11 +799,16 @@ private:
         for (auto &e : qev_)
             if (!e.used && ok(e.car))
                 offer(e.car, Kind::q_purple, e.kind == 4 ? "purple: the fastest lap so far" : "purple sector " + std::to_string(e.kind));
+        // near the line: a car fighting for the top 3 or to get out of the drop zone first, then the one furthest round
         int line = -1;
+        auto line_score = [&](int c) { return frac(c) + (contender(c) ? 1.0f : 0.0f); };
         for (int i = 0; i < cars_n_; i++)
-            if (near_line(i) && (line < 0 || frac(i) > frac(line)))
+            if (near_line(i) && (line < 0 || line_score(i) > line_score(line)))
                 line = i;
-        offer(line, Kind::q_line, "flying lap: about to cross the line");
+        if (line >= 0)
+            offer(line, Kind::q_line, cut > 0 && rank(line) > cut && rank(line) < 99
+                                          ? "flying lap: about to cross the line, in the drop zone (P" + std::to_string(rank(line)) + ")"
+                                          : "flying lap: about to cross the line");
         int started = -1, nextc = -1;
         for (int i = 0; i < cars_n_; i++) {
             if (!flying(i))
@@ -746,6 +822,17 @@ private:
             offer(started, Kind::q_fly, "starts a flying lap (P" + std::to_string(rank(started)) + ")");
         else if (nextc >= 0)
             offer(nextc, Kind::q_fly, "the next car on a flying lap");
+        // nobody on a flying lap: the best placed car out on track (out lap, in lap), not the same one again and again
+        if (best.car < 0 && ended) {
+            int pick = -1;
+            for (int i = 0; i < cars_n_; i++)
+                if (on_track(i) && i != cur_ && (pick < 0 || rank(i) < rank(pick)))
+                    pick = i;
+            if (pick < 0 && cur_ >= 0 && on_track(cur_))
+                pick = cur_;
+            if (pick >= 0)
+                offer(pick, Kind::quiet, "on track (P" + std::to_string(rank(pick)) + ")");
+        }
         if (best.car < 0)
             return out;
 
@@ -803,6 +890,11 @@ private:
         Kind kind = Kind::none;
         std::string why;
     };
+    struct Check {                        // a collision waiting to be judged by what it did
+        int a = -1, b = -1, kmh_a = 0, kmh_b = 0, pos_a = 0, pos_b = 0;
+        bool pit_a = false, pit_b = false;
+        double t = 0, due = 0;
+    };
     struct Pending {
         int car = -1;
         double due = 0;
@@ -840,18 +932,63 @@ private:
     // bookkeeping each decision: new incidents, cars standing still, the gap history for "closing in", battle progress
     template <class Racing, class ByPos> void track(double t, Racing racing, ByPos by_pos)
     {
+        (void)racing;
+        // A collision event comes for every touch, so it is not a crash by itself: 1.8 s later the cars' speed and places say what it
+        // did. A car that lost most of its speed or 3+ places = a crash (incident, any position); otherwise a light contact (a smaller
+        // shot, only inside the preset's positions).
         for (auto &e : coll_)
             if (!e.used) {
                 e.used = true;
-                int c = racing(e.a) ? e.a : (racing(e.b) ? e.b : -1);
-                if (c < 0)
-                    c = e.a;
-                want_incident(t, c, 2, 1.8, "collision of car " + std::to_string(e.a) + " and car " + std::to_string(e.b));
+                auto ok = [&](int c) { return c >= 0 && c < cars_n_ && cars_[c].seen; };
+                if (!ok(e.a))
+                    continue;
+                Check k;
+                k.a = e.a, k.b = ok(e.b) ? e.b : -1, k.due = t + 1.8, k.t = e.t;
+                k.kmh_a = cars_[e.a].kmh, k.pos_a = cars_[e.a].pos, k.pit_a = cars_[e.a].pit != 0;
+                if (k.b >= 0)
+                    k.kmh_b = cars_[k.b].kmh, k.pos_b = cars_[k.b].pos, k.pit_b = cars_[k.b].pit != 0;
+                checks_.push_back(k);
             }
+        for (auto it = checks_.begin(); it != checks_.end();) {
+            if (t < it->due) {
+                ++it;
+                continue;
+            }
+            const Check k = *it;
+            it = checks_.erase(it);
+            // how hard it hit one car: 2 = lost most of its speed, 1 = lost 3+ places, 0 = nothing much
+            auto hurt = [&](int c, int kmh0, int pos0, bool pit0) {
+                if (c < 0 || pit0 || cars_[c].pit != 0 || cars_[c].result != 2)
+                    return 0;
+                int kmh1 = cars_[c].kmh;
+                if (kmh0 >= 60 && (kmh1 * 100 < kmh0 * 45 || kmh1 < 40))
+                    return 2;
+                if (pos0 > 0 && cars_[c].pos >= pos0 + 3)
+                    return 1;
+                return 0;
+            };
+            int ha = hurt(k.a, k.kmh_a, k.pos_a, k.pit_a), hb = hurt(k.b, k.kmh_b, k.pos_b, k.pit_b);
+            if (ha || hb) {
+                int c = hb > ha ? k.b : k.a, o = c == k.a ? k.b : k.a;
+                int kmh0 = c == k.a ? k.kmh_a : k.kmh_b;
+                std::string why = "crash: car " + std::to_string(c) + (std::max(ha, hb) == 2 ? " lost its speed (" + std::to_string(kmh0) + " -> " +
+                                  std::to_string(int(cars_[c].kmh)) + " km/h)" : " lost places") + " after contact with car " + std::to_string(o);
+                want_incident(t, c, 2, 0.0, why);
+            } else if (!k.pit_a && !k.pit_b) {
+                touch_.push_back({k.t, k.a, k.b, false});
+                if (touch_.size() > 40)
+                    touch_.erase(touch_.begin());
+            }
+        }
         for (auto &e : rtmt_)
             if (!e.used) {
                 e.used = true;
-                want_incident(t, e.a, 3, 1.0, "car " + std::to_string(e.a) + " retired");
+                // 0.2.27: an old retirement (the director was paused meanwhile) is not shown: the game has moved the car off by then
+                // (2026-11-27 log: shown 25 s late, from its garage). Shown at once: the car is only on track for a few seconds.
+                if (t - e.t <= 6.0)
+                    want_incident(t, e.a, 3, 0.0, "car " + std::to_string(e.a) + " retired");
+                else
+                    logs_.push_back("car " + std::to_string(e.a) + " retired " + std::to_string(int(t - e.t)) + " s ago: not shown any more");
             }
         for (int i = 0; i < cars_n_; i++) {
             Car &c = cars_[i];
@@ -894,7 +1031,8 @@ private:
     int cars_n_ = 0, max_lap_ = 0, session_type_ = 0, total_laps_ = 0;
     bool paused_ = false, race_ = false;
     double last_data_ = 0;
-    std::vector<Ev> ovtk_, coll_, rtmt_;
+    std::vector<Ev> ovtk_, coll_, rtmt_, touch_;   // touch_ = collisions judged light contact
+    std::vector<Check> checks_;
     double lights_out_ = 0, chequered_t_ = 0;
     bool chequered_ = false;
     int winner_ = -1;
@@ -911,6 +1049,7 @@ private:
     double user_pause_ = 60.0;
     double hold_ = 20.0, quiet_len_ = 25.0, ovt_len_ = 10.0, ovt_win_ = 14.0, bat_start_ = 700.0, bat_keep_ = 1200.0, bat_apart_ = 2.5;
     bool quali_ = false;
+    double q_log_t_ = 0;
     float track_len_ = 0;
     QCar qc_[MAXC];
     std::vector<QEv> qev_;

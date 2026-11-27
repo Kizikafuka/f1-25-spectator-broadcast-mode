@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -25,6 +26,9 @@
 #include <swofty/systems/sessions.hpp>
 #include <swofty/systems/spectator.hpp>
 #include <swofty/telemetry.hpp>
+#include <swofty/overlay.hpp>
+#include <swofty/overlay_ui.hpp>
+#include <deque>
 
 #include "tv_director.hpp"
 // KIZI_PARK = 1 only in the private PPS build: park the extra F1 World entry at the safety car's spot (it needs the car tables of
@@ -35,6 +39,13 @@
 #include "kizi_cars.hpp"   // controller flag names (CUTSCENE) in every build; the car tables are only used with KIZI_PARK
 
 namespace swofty::game {
+// race control (launcher 1.10): the safety car / VSC conditions' updates (wrapped at the end of this file) and the red flag deploy
+using Sess_ScCond_HazardDetected_Update_t = void(void *);
+inline constexpr fn<"Sess_ScCond_HazardDetected_Update", Sess_ScCond_HazardDetected_Update_t> Sess_ScCond_HazardDetected_Update{};
+using Sess_ScCond_TriggerVsc_Update_t = void(void *);
+inline constexpr fn<"Sess_ScCond_TriggerVsc_Update", Sess_ScCond_TriggerVsc_Update_t> Sess_ScCond_TriggerVsc_Update{};
+using Sess_RedFlagSystem_Deploy_t = void(void *, bool);
+inline constexpr fn<"Sess_RedFlagSystem_Deploy", Sess_RedFlagSystem_Deploy_t> Sess_RedFlagSystem_Deploy{};
 using Game_Pitlane_SetVehicleStatus_t = uint64_t(void *, uint64_t, uint64_t);
 inline constexpr fn<"Game_Pitlane_SetVehicleStatus", Game_Pitlane_SetVehicleStatus_t> Game_Pitlane_SetVehicleStatus{};
 using Sess_SpectatorHud_Hide_t = void();
@@ -63,6 +74,8 @@ SWOFTY_SETTING(bool, leave_own_car, true);
 SWOFTY_SETTING(std::string_view, camera_key, "C");
 SWOFTY_SETTING(bool, keep_race, true);
 SWOFTY_SETTING(std::string_view, garage_after, "6");
+SWOFTY_SETTING(std::string_view, crash_watch, "now");
+SWOFTY_SETTING(bool, crash_screen, false);   // test: the game's own crash screen first (flashback there); a Retire there is still kept from ending the race   // after a crash: now, 10 / 20 (seconds: time for a flashback first), key (only your spectate key)
 SWOFTY_SETTING(bool, start_garage, false);
 SWOFTY_SETTING(bool, park_teammate, true);
 #if KIZI_PARK
@@ -71,11 +84,38 @@ SWOFTY_SETTING(std::string_view, park_behind, "15");
 SWOFTY_SETTING(bool, park_control, false);
 #endif
 SWOFTY_SETTING(bool, bg_run, true);
+SWOFTY_SETTING(std::string_view, spect_hud, "auto");   // the game's spectator HUD while watching: auto (hidden with F1 Broadcast Overlay), show, hide
 SWOFTY_SETTING(std::string_view, panel_mode, "off");   // off, on, on_open
 SWOFTY_SETTING(std::string_view, panel_port, "8765");
+SWOFTY_SETTING(std::string_view, island, "on");   // off, on (only while spectating; a saved "on" from before 0.2.7 keeps working), always (every race), reduced (every race, no animation)
+SWOFTY_SETTING(std::string_view, island_key, "F");   // opens / closes the island menu with the cursor
+SWOFTY_SETTING(std::string_view, island_style, "auto");   // full (the bar at the top), minimal (news cards at the bottom left), auto
+SWOFTY_SETTING(std::string_view, island_close, "5");   // closing-in news: off, 5 (top 5), 10 (top 10)
+SWOFTY_SETTING(std::string_view, news_key, "H");     // watch the car of the news the island shows
 SWOFTY_SETTING(std::string_view, udp_port, "20777");
 SWOFTY_SETTING(std::string_view, udp_forward, "off");
 SWOFTY_SETTING(bool, debug_log, true);
+SWOFTY_SETTING(std::string_view, retired_stay, "20");   // a retired AI car stays where it stopped this many seconds before the game moves it to its garage (off, 10, 20, 30)
+SWOFTY_SETTING(bool, fb_parked, false);  // test: the instant replay (watch only, no flashback) while your car is parked in its garage
+
+// 0.2.6: the game's own overtake (OVTK) and collision (COLL) events seen on UDP, for AI Driver Behaviour's race stats
+// (it reads them through kizi_udp_counts: the game sends its telemetry to one port only, and this addon holds it).
+#include <atomic>
+static std::atomic<int> g_udp_ovtk{0}, g_udp_coll{0}, g_udp_rtmt{0};
+extern "C" __declspec(dllexport) void kizi_udp_counts(int *ovtk, int *coll)
+{
+    if (ovtk)
+        *ovtk = g_udp_ovtk.load();
+    if (coll)
+        *coll = g_udp_coll.load();
+}
+// 0.2.7: retirements (RTMT) too
+extern "C" __declspec(dllexport) void kizi_udp_counts3(int *ovtk, int *coll, int *rtmt)
+{
+    kizi_udp_counts(ovtk, coll);
+    if (rtmt)
+        *rtmt = g_udp_rtmt.load();
+}
 
 namespace {
 
@@ -144,6 +184,8 @@ bool game_in_front()
 
 int key_vk(std::string_view k)
 {
+    if (k.size() == 1 && ((k[0] >= 'A' && k[0] <= 'Z') || (k[0] >= '0' && k[0] <= '9')))
+        return k[0];   // a letter or a digit: its virtual key code is the character
     if (k.size() >= 2 && k[0] == 'F') {
         int n = std::atoi(std::string(k.substr(1)).c_str());
         if (n >= 1 && n <= 12)
@@ -155,9 +197,37 @@ int key_vk(std::string_view k)
 std::atomic<int> g_player{-1};   // your vehicle index, learnt from the session events
 
 std::atomic<bool> kc_broken{false};  // the terminal damage message was dropped for your car
-double kc_since = 0;                 // when the message was dropped
+double kc_since = 0;                 // when watching started after the crash (the wreck's garage timer counts from it)
+// After a crash: 0 = waiting (a few seconds for a flashback, or for your spectate key), 1 = watching may start and the wreck may go to
+// the garage, 2 = you switched watching off after the crash (only your key starts it again; a flashback still undoes the crash)
+std::atomic<int> kc_watch{1};
+std::atomic<double> kc_crash_t{0};      // when the crash message was dropped
+std::atomic<double> g_flashback_t{0};   // the game's UDP feed reported a flashback (event FLBK) at this time
+std::atomic<bool> g_watching{false};    // spectating is on (a copy of `active` for the UDP thread)
 std::atomic<uint32_t> kc_parked{0};  // bit mask of the cars parked in the garage on purpose: they stay there
 std::atomic<bool> kc_garaged{false}; // your wreck was sent to the garage: it stays there
+std::atomic<int> kc_vehicle{-1};     // your car, when the message for it was dropped
+std::atomic<int> kc_release_car{-1}; // a restart came while we held this car in its garage: it is given back (status 1) on the next tick
+// 0.2.27: a retired AI car. When it retired (its controller flags or the RTMT event, whichever came first; 0 = not retired), whether the
+// game's garage call went through, and that call held back for a while (retired_stay) so the car stays where it stopped.
+std::atomic<double> g_ret_t[32];
+std::atomic<uint32_t> g_ret_garaged{0};
+struct RetHold {
+    void *sys = nullptr;
+    double due = 0;
+};
+RetHold g_ret_hold[32];
+std::mutex g_ret_mu;
+void ret_clear()
+{
+    for (auto &x : g_ret_t)
+        x = 0;
+    g_ret_garaged = 0;
+    std::lock_guard<std::mutex> g(g_ret_mu);
+    for (auto &h : g_ret_hold)
+        h = {};
+}
+void ret_note(int car, const char *how);
 // The entrants the game reports with its session events: car index, team id, human flag. Used to find your car and your
 // teammate before the race (the telemetry feed is not available on every setup).
 struct EntrantInfo {
@@ -177,6 +247,7 @@ std::atomic<bool> sg_race{false};     // race.start was seen in this session
 std::atomic<bool> g_reset_new_session{false};   // the reset came from session.start (a restart keeps your off choice)
 double g_late_cleanup[3] = {0, 0, 0};   // after a restart the game rebuilds its HUD a little later: clean up again then
 std::atomic<bool> g_reset_req{false};   // race.start / session.start seen: reset everything on the next tick
+std::atomic<bool> g_no_session{false};  // the session ended: nothing switches spectating on until the next session / race start
 
 // The session type from the session events (practice 0, qualifying 1, race 2, sprint 3, time trial 4; -1 = not known). The rule "move off a
 // car that is out" only makes sense in a race: in practice and qualifying most cars sit in the pit lane or garage on purpose.
@@ -203,6 +274,7 @@ void clear_player(const char *event)
 {
     // switch the director off before the session is torn down (the game crashed on exit with it still on)
     spectate_off(event);
+    g_no_session = true;   // a leftover (the key's on state, a pending refresh) switched it on again while the session was torn down
     if (g_player.exchange(-1) != -1)
         LOG("%s: session over, your car forgotten", event);
 }
@@ -217,6 +289,7 @@ void watch_player_events()
             // a restart or a new session fires race.start / session.start again: start from a clean state
             if (name == "race.start" || name == "session.start") {
                 g_reset_req = true;
+                g_no_session = false;
                 if (name == "session.start")
                     g_reset_new_session = true;
                 if (name == "session.start") {
@@ -240,10 +313,21 @@ void watch_player_events()
                 } else if (name == "race.start" && !sg_parked.load()) {
                     sg_t0 = now();   // not parked yet (or the option was off before): try again now
                 }
+                // A wreck we held in its garage: the game's own "back to status 1" calls were blocked by the wrap, so at the restart the car
+                // was still in its garage and the game gave it to the AI ("player car -1" at lights out, 5 of 5 restarts in a player's
+                // log 2026-11-26). Not with Garage start: that parks the car again anyway.
+                if (name == "race.start" && !start_garage) {
+                    int held = kc_garaged.load() ? kc_vehicle.load() : -1;
+                    if (held < 0 && g_player.load() >= 0 && (kc_parked.load() >> g_player.load() & 1))
+                        held = g_player.load();
+                    if (held >= 0)
+                        kc_release_car = held;
+                }
                 kc_broken = false;    // at once, before the tick can send the car to the garage again
                 kc_since = 0;
                 kc_garaged = false;
                 kc_parked = 0;   // at once: the game puts the car back on the grid now, the wrap must not hold it
+                ret_clear();     // and no retired car's garage call is held any more
             }
             // the entrants list (car, team, human) comes with the session events once the grid is known
             auto parts = ctx.participants();
@@ -304,9 +388,19 @@ std::atomic<int> udp_packets{0};
 // The TV director (tv_director.hpp) reads the lap, session, car telemetry and event packets of the same port while the option is on.
 tvd::Director g_tvd;
 
+// The camera director's mode: the setting, or what the island's menu chose for this session (-1 = the setting).
+std::atomic<int> g_dir_override{-1};
+
+std::string_view dir_mode()
+{
+    static const std::string_view names[4] = {"off", "broadcast", "top10", "action"};
+    int o = g_dir_override.load();
+    return o >= 0 && o < 4 ? names[o] : std::string_view(tv_director);
+}
+
 bool tvd_enabled()
 {
-    std::string_view m = tv_director;
+    std::string_view m = dir_mode();
     return m == "broadcast" || m == "top10" || m == "action";
 }
 
@@ -314,7 +408,77 @@ std::atomic<int> g_dir_paused{-1};          // the camera director for the web p
 std::atomic<bool> g_tvd_resume{false};      // the panel's Resume button
 std::atomic<int> g_view_car{-1}, g_view_cam{0};   // what the spectator camera shows (set by the tick, read by the web panel)
 std::atomic<int> g_udp_state{0};   // 0 not listening, 1 listening, 2 port busy (for the web panel's message)
+std::atomic<bool> g_live_on{false};        // live_feed.hpp: Swofty's live state delivers, the UDP socket stays closed
 void bp_packet(const uint8_t *d, int n);   // broadcast_panel.hpp
+bool island_on();                          // island.hpp
+bool island_needs_udp();                   // island.hpp
+
+// One packet of the game's UDP telemetry (from the socket, or built by the live feed from Swofty's live state): the counts for AI
+// Driver Behaviour, the web panel / island data, the camera director and the entrants list.
+void udp_handle(uint8_t *buf, int n)
+{
+    static std::string last_sig;
+    uint16_t fmt = uint16_t(buf[0] | buf[1] << 8);
+    if ((fmt == 2026 || fmt == 2025) && n >= 33 && buf[6] == 3) {   // 0.2.6: counts for AI Driver Behaviour's race stats
+        if (!std::memcmp(buf + 29, "OVTK", 4))
+            g_udp_ovtk++;
+        else if (!std::memcmp(buf + 29, "COLL", 4))
+            g_udp_coll++;
+        else if (!std::memcmp(buf + 29, "RTMT", 4)) {
+            g_udp_rtmt++;
+            if (n >= 34)
+                ret_note(buf[33], "RTMT event");
+        }
+        else if (!std::memcmp(buf + 29, "FLBK", 4))
+            g_flashback_t = now();   // a flashback: undoes a crash that is still waiting (crash_watch)
+    }
+    if ((fmt == 2026 || fmt == 2025) && n >= 30 && (panel_on() || island_on()))
+        bp_packet(buf, n);
+    if (fmt == 2026 && n >= 30 && tvd_enabled()) {
+        // the TV director: session (1), lap data (2), events (3) and car telemetry (6)
+        double tn = now();
+        switch (buf[6]) {
+        case 1: g_tvd.feed_session(buf, n, tn); break;
+        case 2: g_tvd.feed_lap(buf, n, tn); break;
+        case 3: g_tvd.feed_event(buf, n, tn); break;
+        case 6: g_tvd.feed_telemetry(buf, n, tn); break;
+        default: break;
+        }
+    }
+    if (fmt != 2026 || n < 30 || buf[6] != 4)
+        return;
+    int num = std::min<int>(buf[29], 24);
+    if (n < 30 + num * 60)
+        return;
+    std::vector<EntrantInfo> list;
+    std::string sig;
+    for (int i = 0; i < num; i++) {
+        const uint8_t *e = buf + 30 + i * 60;
+        EntrantInfo en;
+        en.car = i;
+        en.human = e[0] == 0;
+        en.team = std::to_string(e[3] != 255 ? e[3] : e[5]);
+        list.push_back(en);
+        sig += en.human ? 'H' : 'a';
+        sig += en.team;
+        sig += ',';
+    }
+    if (sig == last_sig)
+        return;
+    last_sig = sig;
+    int humans = 0, me = -1;
+    for (const auto &e : list)
+        if (e.human) {
+            humans++;
+            if (me < 0)
+                me = e.car;
+        }
+    {
+        std::lock_guard<std::mutex> g(g_entrants_mu);
+        g_entrants = std::move(list);
+    }
+    LOG("ENTRANTS from the UDP participants packet: %d car(s), %d human, first human car %d", num, humans, me);
+}
 
 DWORD WINAPI udp_main(void *)
 {
@@ -323,24 +487,26 @@ DWORD WINAPI udp_main(void *)
         return 0;
     SOCKET us = INVALID_SOCKET;
     int bound_port = 0;
-    std::string last_sig;
     uint8_t buf[2048];
     bool idle_logged = false;
     for (;;) {
         // the port is only opened when the data is needed: "park me" and "park my teammate" both on, or the TV director on.
         // Otherwise no socket at all, so another program (or another addon) can have the port.
-        bool need = (start_garage && park_teammate) || tvd_enabled() || panel_on();
-        if (!need) {
-            g_udp_state = 0;
+        bool need = (start_garage && park_teammate) || tvd_enabled() || panel_on() || island_needs_udp();
+        bool live = g_live_on.load();   // Swofty's live state delivers (live_feed.hpp): no socket
+        if (!need || live) {
+            if (live)
+                g_udp_state = 1;   // data is there (the web panel's message)
+            else
+                g_udp_state = 0;
             if (us != INVALID_SOCKET) {
                 closesocket(us);
                 us = INVALID_SOCKET;
                 bound_port = 0;
-                last_sig.clear();
-                LOG("UDP telemetry: port closed (the teammate option and the TV director are off)");
+                LOG("UDP telemetry: port closed (%s)", live ? "Swofty's live state delivers the data" : "nothing needs it now");
             } else if (!idle_logged) {
                 idle_logged = true;
-                LOG("UDP telemetry: not listening (only used for 'park my teammate too' and the TV director)");
+                LOG("UDP telemetry: not listening (used for 'park my teammate too', the camera director, the web panel and the island while it shows)");
             }
             Sleep(1000);
             continue;
@@ -354,8 +520,8 @@ DWORD WINAPI udp_main(void *)
         if (us == INVALID_SOCKET) {
             us = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             if (us != INVALID_SOCKET) {
-                BOOL yes = TRUE;
-                setsockopt(us, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&yes), sizeof yes);
+                // no SO_REUSEADDR: on Windows it lets a second socket bind a port that is in use and take its packets, so another
+                // telemetry tool (SimHub...) on the same port lost its data without a word. Without it a busy port is reported.
                 DWORD to = 500;
                 setsockopt(us, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&to), sizeof to);
                 sockaddr_in a{};
@@ -372,8 +538,8 @@ DWORD WINAPI udp_main(void *)
                 }
                 bound_port = port;
                 g_udp_state = 1;
-                LOG("UDP telemetry: listening on port %d (%s%s%s%s)", port, start_garage && park_teammate ? "teams" : "",
-                    start_garage && park_teammate && tvd_enabled() ? " and " : "", tvd_enabled() ? "TV director" : "", panel_on() ? " web panel" : "");
+                LOG("UDP telemetry: listening on port %d (for:%s%s%s%s)", port, start_garage && park_teammate ? " teams" : "", tvd_enabled() ? " camera director" : "",
+                    panel_on() ? " web panel" : "", island_needs_udp() ? " island" : "");
             } else {
                 Sleep(5000);
                 continue;
@@ -404,55 +570,10 @@ DWORD WINAPI udp_main(void *)
                 }
             }
         }
-        uint16_t fmt = uint16_t(buf[0] | buf[1] << 8);
-        if ((fmt == 2026 || fmt == 2025) && n >= 30 && panel_on())
-            bp_packet(buf, n);
-        if (fmt == 2026 && n >= 30 && tvd_enabled()) {
-            // the TV director: session (1), lap data (2), events (3) and car telemetry (6)
-            double tn = now();
-            switch (buf[6]) {
-            case 1: g_tvd.feed_session(buf, n, tn); break;
-            case 2: g_tvd.feed_lap(buf, n, tn); break;
-            case 3: g_tvd.feed_event(buf, n, tn); break;
-            case 6: g_tvd.feed_telemetry(buf, n, tn); break;
-            default: break;
-            }
-        }
-        if (fmt != 2026 || n < 30 || buf[6] != 4)
-            continue;
-        int num = std::min<int>(buf[29], 24);
-        if (n < 30 + num * 60)
-            continue;
-        std::vector<EntrantInfo> list;
-        std::string sig;
-        for (int i = 0; i < num; i++) {
-            const uint8_t *e = buf + 30 + i * 60;
-            EntrantInfo en;
-            en.car = i;
-            en.human = e[0] == 0;
-            en.team = std::to_string(e[3] != 255 ? e[3] : e[5]);
-            list.push_back(en);
-            sig += en.human ? 'H' : 'a';
-            sig += en.team;
-            sig += ',';
-        }
-        if (sig == last_sig)
-            continue;
-        last_sig = sig;
-        int humans = 0, me = -1;
-        for (const auto &e : list)
-            if (e.human) {
-                humans++;
-                if (me < 0)
-                    me = e.car;
-            }
-        {
-            std::lock_guard<std::mutex> g(g_entrants_mu);
-            g_entrants = std::move(list);
-        }
-        LOG("ENTRANTS from the UDP participants packet: %d car(s), %d human, first human car %d", num, humans, me);
+        udp_handle(buf, n);
     }
 }
+#include "live_feed.hpp"
 
 // ---- keep the game running when its window loses focus (ported from AI Drive) ----------------------------------------
 // Keeps the game running when its window loses focus (you click the web panel in a browser on the same PC).
@@ -562,9 +683,12 @@ DWORD WINAPI keep_main(void *)
 // of this file drops that one message for your car (a car in human control, or the one we know is yours), so the race goes
 // on; the wrecked car stays where it is and we spectate. The message's vtable is found from a code pattern at load.
 uintptr_t kc_term_vt = 0;
-std::atomic<int> kc_vehicle{-1};     // your car, when the message for it was dropped
+uintptr_t kc_status_vt = 0;          // MessageVehicleStatusRequest (a car's result: 7 = retired)
+std::atomic<bool> kc_retired_now{false};   // your retirement was just kept from ending the race (the tick tells you)
 std::atomic<void *> kc_pit_system{nullptr};   // the pit lane system, seen on the game's own calls
 thread_local bool kc_own_call = false;
+int kc_check_car = -1;      // a car we sent to the garage: where it is 1.5 s later goes to the log
+double kc_check_at = 0;
 double kc_session_gone = 0;
 
 bool mem_read(uintptr_t a, void *out, size_t n)
@@ -585,6 +709,18 @@ void kc_find()
             kc_term_vt = at + 16 + intptr_t(rel);
     }
     LOG("keep race: terminal damage message %s (matches %d)", kc_term_vt ? "found" : "NOT found", hits);
+    // The status request site of Game::setLocalPlayersStatuses (the pause menu's Retire posts status 7 from it): the signature comes
+    // from Terminal Damage by nyannoying, which posts the same message for its own retirement.
+    uintptr_t site = 0;
+    int h2 = swofty::api->scan(".xtls",
+        "48 8B 0D ?? ?? ?? ?? 48 C7 84 24 90 00 00 00 00 00 00 00 48 8D 15 ?? ?? ?? ?? 48 89 94 24 88 00 00 00 89 84 24 "
+        "98 00 00 00 48 8B 49 08 4C 89 F2 E8", &site);
+    if (h2 == 1) {
+        int32_t rel;
+        if (mem_read(site + 0x16, &rel, 4))
+            kc_status_vt = site + 0x1a + intptr_t(rel);
+    }
+    LOG("keep race: retirement message %s (matches %d)", kc_status_vt ? "found" : "NOT found", h2);
 }
 
 // ---- the UI registry (ported from AI Drive) ------------------------------------------------------------------------
@@ -865,6 +1001,64 @@ bool is_safety_car(uint32_t car)
 bool watchable(uint32_t car)
 {
     return car_racing(car) && !is_safety_car(car);
+}
+
+double ret_stay_s()
+{
+    std::string_view s = retired_stay;
+    return s == "10" ? 10.0 : s == "20" ? 20.0 : s == "30" ? 30.0 : 0.0;
+}
+
+void ret_note(int car, const char *how)
+{
+    if (car < 0 || car >= 32 || car == g_player.load())
+        return;
+    double z = 0;
+    if (!g_ret_t[car].compare_exchange_strong(z, now()))
+        return;
+    LOG("%s RETIRED CAR %d: retired (seen from %s)", tstamp().c_str(), car, how);
+    // the flags come before the RTMT event (up to 5 s on the UDP feed): the director hears of it now. The later event is not
+    // shown twice (a car shown for an incident waits 50 s).
+    if (tvd_enabled() && std::strcmp(how, "RTMT event") != 0) {
+        uint8_t ev[36] = {};
+        ev[0] = 2026 & 0xff, ev[1] = 2026 >> 8, ev[6] = 3;
+        std::memcpy(ev + 29, "RTMT", 4);
+        ev[33] = uint8_t(car), ev[34] = 255;
+        g_tvd.feed_event(ev, int(sizeof ev), now());
+    }
+}
+
+// every 0.25 s in a race: a car whose retired / terminal damage flag came on retired now (this is the fastest signal); held garage
+// calls whose time is up go through now
+void ret_tick()
+{
+    static double next = 0;
+    if (now() < next)
+        return;
+    next = now() + 0.25;
+    int st = g_session_type.load();
+    if (st == 2 || st == 3 || st < 0)
+        for (uint32_t c = 0; c < 32; c++) {
+            const CarCf &s = cf(c);
+            if (s.ok && !s.human && (s.flags & ((1u << 4) | (1u << 9))))
+                ret_note(int(c), "its controller flags");
+        }
+    void *due_sys[32] = {};
+    {
+        std::lock_guard<std::mutex> g(g_ret_mu);
+        for (int c = 0; c < 32; c++)
+            if (g_ret_hold[c].due > 0 && now() >= g_ret_hold[c].due) {
+                due_sys[c] = g_ret_hold[c].sys;
+                g_ret_hold[c] = {};
+            }
+    }
+    for (int c = 0; c < 32; c++)
+        if (due_sys[c] && swofty::game::Game_Pitlane_SetVehicleStatus.address()) {
+            kc_own_call = true;
+            uint64_t r = swofty::game::Game_Pitlane_SetVehicleStatus(due_sys[c], uint64_t(c), 9);
+            kc_own_call = false;
+            LOG("%s RETIRED CAR %d: now sent to its garage (the held call), returned %llu", tstamp().c_str(), c, (unsigned long long)r);
+        }
 }
 
 bool ai_driving()
@@ -1163,6 +1357,8 @@ bool kc_garage_car(int v, const char *why)
     kc_own_call = true;
     uint64_t r = swofty::game::Game_Pitlane_SetVehicleStatus(sys, uint64_t(v), 9);
     kc_own_call = false;
+    kc_check_car = int(v);
+    kc_check_at = now() + 1.5;
     kc_parked |= 1u << v;
     LOG("%s GARAGE: car %d sent to the garage (%s), call returned %llu", tstamp().c_str(), v, why, (unsigned long long)r);
     return true;
@@ -1254,6 +1450,8 @@ void kc_garage(const char *why)
     kc_own_call = true;
     uint64_t r = swofty::game::Game_Pitlane_SetVehicleStatus(sys, uint64_t(v), 9);
     kc_own_call = false;
+    kc_check_car = int(v);
+    kc_check_at = now() + 1.5;
     kc_garaged = true;
     LOG("%s GARAGE: car %d sent to the garage (%s), call returned %llu", tstamp().c_str(), v, why, (unsigned long long)r);
     toast("CAR IN THE GARAGE", "THE RACE GOES ON");
@@ -1273,6 +1471,7 @@ void spectate_off(const char *why, bool race_end)
     LOG("spectate OFF (%s): set_active(false) -> %s", why, swofty::result_name(r));
     hb_set(false);
     active = false;
+    g_watching = false;
     hud_keep = false;
     tries = 0;
     last_following = -2;
@@ -1323,6 +1522,93 @@ void hud_cleanup(const char *why, bool was_active, bool keep_hidden)
     }
 }
 
+// Terminal Damage (nick.terminal-damage-probe by nyannoying) keeps your car after a crash by itself (turn our "keep the race going"
+// off then). Its published state API (terminal_damage_api.h, version 1: TerminalDamageGetApi in terminal_damage_probe.dll) says when
+// your car is out: states 3 retiring, 4 in the garage, 5 retired. Only the layout is mirrored here; nothing happens without the addon.
+struct TdState {
+    uint32_t size, state;
+    int32_t vehicle_id;
+    uint32_t damage_mask, player_out, reserved;
+};
+struct TdApiV1 {
+    uint32_t version, size;
+    int (*get_state)(TdState *out, uint32_t out_size);
+    uint64_t (*subscribe)(void (*)(const TdState *, void *), void *);
+    void (*unsubscribe)(uint64_t);
+};
+
+// true while Terminal Damage says your car is out of the race (polled twice a second)
+bool td_out()
+{
+    static const TdApiV1 *api = nullptr;
+    static double look_at = 0, poll_at = 0;
+    static bool out = false, logged = false;
+    static uint32_t last_state = 99;
+    double t = now();
+    if (!api) {
+        if (t < look_at)
+            return false;
+        look_at = t + 5.0;
+        HMODULE m = GetModuleHandleW(L"terminal_damage_probe.dll");
+        if (!m)
+            return false;
+        using GetApi = const TdApiV1 *(*)(uint32_t);
+        auto get = reinterpret_cast<GetApi>(reinterpret_cast<void *>(GetProcAddress(m, "TerminalDamageGetApi")));
+        api = get ? get(1) : nullptr;
+        if (api && (!api->get_state || api->size < sizeof(TdApiV1)))
+            api = nullptr;
+        if (!logged) {
+            logged = true;
+            LOG("Terminal Damage found: %s", api ? "its state API v1 tells us when your car is out (spectating starts then)"
+                                                 : "no state API v1 (an older or newer version): press your spectate key after a DNF");
+        }
+        if (!api)
+            return false;
+    }
+    if (t < poll_at)
+        return out;
+    poll_at = t + 0.5;
+    TdState st{};
+    st.size = sizeof st;
+    if (!api->get_state(&st, sizeof st))
+        return out = false;
+    int me = g_player.load();
+    bool mine = st.vehicle_id < 0 || me < 0 || st.vehicle_id == me;
+    out = mine && st.state >= 3 && st.state <= 5;
+    if (st.state != last_state) {
+        last_state = st.state;
+        LOG("%s Terminal Damage: your car (vehicle %d) state %u%s", tstamp().c_str(), st.vehicle_id, st.state,
+            out ? " = out: spectating starts" : "");
+    }
+    if (out && me < 0 && st.vehicle_id >= 0) {
+        g_player = st.vehicle_id;
+        LOG("your car is vehicle %d (learnt from Terminal Damage)", st.vehicle_id);
+    }
+    return out;
+}
+
+// The game's own spectator HUD (its broadcast tower and cards) while watching: kept up by us (the game hides it), or left hidden so a
+// broadcast overlay addon draws alone. Auto = hidden while Swofty's F1 Broadcast Overlay is loaded (it replaces the race HUD only, so
+// the game's spectator HUD stayed under it, e.g. the fastest lap card).
+bool game_hud_on()
+{
+    std::string_view m = spect_hud;
+    if (m == "show")
+        return true;
+    if (m == "hide")
+        return false;
+    static double next = 0;
+    static bool fbo = false;
+    if (now() >= next) {
+        next = now() + 5.0;
+        bool was = fbo;
+        fbo = GetModuleHandleW(L"f1_broadcast_overlay.dll") != nullptr;
+        if (fbo != was)
+            LOG("F1 Broadcast Overlay %s: the game's spectator HUD is %s while watching", fbo ? "loaded" : "not loaded", fbo ? "left hidden" : "kept up");
+    }
+    return !fbo;
+}
+
 void spectate_on(const char *why)
 {
     if (active || now() < next_try)
@@ -1330,12 +1616,17 @@ void spectate_on(const char *why)
     next_try = now() + 1.0;
     auto r = swofty::spectator::set_active(true);
     if (r != swofty::Result::ok) {
-        LOG("spectate ON (%s): set_active(true) -> %s (will try again)", why, swofty::result_name(r));
+        static double said = 0;   // once every 10 s: before a session is live the core answers "late" for as long as you wait
+        if (now() - said > 10.0) {
+            said = now();
+            LOG("spectate ON (%s): set_active(true) -> %s (will try again every second; this line every 10 s)", why, swofty::result_name(r));
+        }
         return;
     }
     LOG("spectate ON (%s): set_active(true) -> ok", why);
     active = true;
-    hud_keep = true;
+    g_watching = true;
+    hud_keep = game_hud_on();
     act_started = now();
     g_spec_t0 = now();
     hm_fixes = 0;
@@ -1440,11 +1731,94 @@ int cutscene_bit()
     return bit;
 }
 
+// A flashback since the crash at `since`: the game's FLBK event on the UDP feed, or the session clock running again from an earlier
+// time (Swofty's telemetry, no UDP needed). Watching an instant replay and leaving it without a flashback brings the clock back to where
+// it was, so the earlier time must hold, and the clock run on from it, for 2 s.
+bool kc_flashback(double since)
+{
+    if (g_flashback_t.load() > since) {
+        LOG("%s keep race: the game reported a flashback (UDP event FLBK)", tstamp().c_str());
+        return true;
+    }
+    static double for_crash = -1, back_t = 0;
+    static float top = -1, back_st = 0;
+    if (for_crash != since) {
+        for_crash = since;
+        top = -1;
+        back_t = 0;
+    }
+    swofty::telemetry::SessionState ss{};
+    if (swofty::telemetry::session(&ss) != swofty::telemetry::Result::ok)
+        return false;
+    float st = ss.session_time;
+    if (top >= 0 && st + 0.5f < top) {
+        if (back_t == 0) {
+            back_t = now();
+            back_st = st;
+        } else if (now() - back_t >= 2.0 && st > back_st + 1.0f) {
+            LOG("%s keep race: flashback seen (session clock %.1f s -> %.1f s and running)", tstamp().c_str(), top, back_st);
+            return true;
+        }
+    } else {
+        back_t = 0;   // not back (any more): a replay that was only watched
+        top = std::max(top, st);
+    }
+    return false;
+}
+
+// After your crash (the message was dropped): watching starts at once, after a wait that leaves time for a flashback, or only with your
+// spectate key (crash_watch). While it waits, a flashback undoes the crash and the race is yours again. Pressing the key off after a crash
+// (state 2) holds it: the wreck stays where it is until you press the key again, and a flashback still undoes the crash.
+void kc_crash_tick()
+{
+    if (kc_retired_now.exchange(false)) {
+        user_off = false;   // retiring is your choice to watch now, also after the key switched watching off
+        toast("YOU RETIRED", "THE RACE GOES ON: WATCH THE REST");
+    }
+    if (!kc_broken.load() || kc_watch.load() == 1)
+        return;
+    double crash = kc_crash_t.load(), t = now();
+    std::string_view cw = crash_watch;
+    double wait = cw == "10" ? 10.0 : cw == "20" ? 20.0 : cw == "key" ? -1.0 : 0.0;
+    int state = kc_watch.load();
+    static double told = 0;
+    if (state == 0 && wait != 0 && told != crash) {
+        told = crash;
+        std::string key{std::string_view(hotkey)};
+        std::string detail = wait > 0 ? "FLASHBACK NOW, OR WATCH IN " + std::to_string(int(wait)) + " S" : "FLASHBACK, OR PRESS " + key + " TO WATCH";
+        LOG("%s keep race: your car is out, watching %s", tstamp().c_str(), wait > 0 ? ("starts in " + std::to_string(int(wait)) + " s unless you use a flashback").c_str()
+                                                                                       : "starts when you press your spectate key");
+        toast("YOUR CAR IS OUT", detail.c_str());
+    }
+    if (wait != 0 || state == 2) {
+        if (kc_flashback(crash)) {
+            kc_broken = false;
+            kc_watch = 1;
+            LOG("%s keep race: the crash is undone, your race goes on", tstamp().c_str());
+            toast("CRASH UNDONE", "FLASHBACK: KEEP RACING");
+            return;
+        }
+    }
+    bool go = manual_on || active || (state == 0 && (wait == 0 || (wait > 0 && t - crash >= wait)));
+    if (go) {
+        kc_watch = 1;
+        kc_since = t;
+        if (wait != 0 || state == 2)
+            LOG("%s keep race: watching starts (%s)", tstamp().c_str(), manual_on ? "your key" : active ? "already watching" : "the wait is over");
+    }
+}
+
 void tick()
 {
     {
         PerfScope p(3);
         learn_me();
+    }
+    if (kc_check_at && now() >= kc_check_at) {
+        kc_check_at = 0;
+        auto st = swofty::cars::live::Car(uint32_t(kc_check_car)).control();
+        LOG("%s GARAGE CHECK: car %d 1.5 s after the garage call: %s, controller flags %#x (pit lane bit %d)", tstamp().c_str(), kc_check_car,
+            st ? (st->mode == swofty::sessions::Control::human ? "human" : "AI") : "no controller", st ? st->flags : 0u, st ? int(st->flags & 1u) : -1);
     }
     {
         PerfScope p(9);
@@ -1549,6 +1923,8 @@ void tick()
                 }
                 sg_parked = true;
                 if (sg_race.load()) {
+                    kc_watch = 1;       // no flashback wait for a garage start
+                    kc_crash_t = now();
                     kc_broken = true;   // the race is on: spectating starts by itself, like after a crash
                     kc_since = now();
                 }
@@ -1563,18 +1939,35 @@ void tick()
         }
     }
     perf_add(5, pt_garage);
+    kc_crash_tick();
     {
+        // the wreck goes to the garage only once watching has started: not while you may still use a flashback
         std::string_view ga = garage_after;
         double limit = ga == "3" ? 3 : ga == "6" ? 6 : ga == "10" ? 10 : 0;
-        if (kc_broken.load() && !kc_garaged.load() && limit > 0 && kc_since > 0 && now() - kc_since >= limit)
+        if (kc_broken.load() && kc_watch.load() == 1 && !kc_garaged.load() && limit > 0 && kc_since > 0 && now() - kc_since >= limit)
             kc_garage("the crash message was dropped earlier");
     }
     LARGE_INTEGER pt_ai = perf_now();
     bool ai = ai_driving();
     perf_add(6, pt_ai);
-    bool out = kc_broken.load();
+    bool out = kc_broken.load() && kc_watch.load() == 1;   // your car is out and watching may start (crash_watch)
+    if (int rel = kc_release_car.exchange(-1); rel >= 0 && rel < 32) {
+        void *sys = kc_pit_system.load();
+        if (sys && swofty::game::Game_Pitlane_SetVehicleStatus.address()) {
+            kc_own_call = true;
+            uint64_t r = swofty::game::Game_Pitlane_SetVehicleStatus(sys, uint64_t(rel), 1);
+            kc_own_call = false;
+            LOG("%s GARAGE: restart: car %d given back from its garage (status 1) so the game hands it to you, call returned %llu", tstamp().c_str(),
+                rel, (unsigned long long)r);
+        } else {
+            LOG("%s GARAGE: restart: car %d could not be given back (pit lane system not seen)", tstamp().c_str(), rel);
+        }
+    }
+    if (!g_no_session.load())
+        ret_tick();
     if (g_reset_req.exchange(false)) {
         bool was = active;
+        ret_clear();
         spectate_off("race restart or new session");
         kc_broken = false;
             kc_garaged = false;
@@ -1597,8 +1990,16 @@ void tick()
         LOG("reset: race (re)start or new session, spectating %s, all state cleared", was ? "switched off" : "was off");
         return;
     }
-    bool want = !user_off && !race_over && (manual_on || kc_broken.load() || (auto_on && (ai || out)));
-    const char *reason = manual_on ? "key" : out ? "your car is out" : "AI Drive is driving";
+    bool no_sess = g_no_session.load();
+    if (no_sess) {   // between sessions: forget the key's on state and any pending refresh
+        manual_on = false;
+        kc_broken = false;
+        sc_bounce_at = 0;
+        bounce_follow = -1;
+    }
+    bool td = !no_sess && td_out();
+    bool want = !no_sess && !user_off && !race_over && (manual_on || out || td || (auto_on && ai));
+    const char *reason = manual_on ? "key" : td ? "Terminal Damage: your car is out" : out ? "your car is out" : "AI Drive is driving";
     // your car is also known from the crash message we dropped for it
     if (g_player.load() < 0 && kc_vehicle.load() >= 0) {
         g_player = kc_vehicle.load();
@@ -1619,8 +2020,14 @@ void tick()
     }
     PerfScope spectating(7);
     hm_watch();
-    hb_set(true);
-    hm_fix();
+    if (game_hud_on()) {   // keep the game's spectator HUD up
+        hud_keep = true;
+        hb_set(true);
+        hm_fix();
+    } else {               // a broadcast overlay draws instead: the game hides its own HUD as usual
+        hud_keep = false;
+        hb_set(false);
+    }
     int me = g_player.load();
     auto view = swofty::spectator::current();
     int following = view ? int(view->following.index()) : -1;
@@ -1639,18 +2046,58 @@ void tick()
             return;
         }
     }
+    // 0.2.27: the camera is on a car that retired in the last 6 s: stay on it until 12 s after its retirement (or its garage). The game
+    // moves its camera off a retired car by itself after about 2 s (2026-11-27 log: H on car 21, 2 s later car 12, no move of ours), so
+    // that car is followed again, at most 3 times. The director and the auto-pick leave it alone meanwhile.
+    static int rw_car = -1, rw_tries = 0;
+    static double rw_until = 0, rw_next = 0;
+    if (following >= 0 && following < 32 && following != me && following != rw_car) {
+        double rt = g_ret_t[following].load();
+        if (rt > 0 && now() - rt < 6.0 && !(g_ret_garaged.load() >> following & 1)) {
+            rw_car = following, rw_tries = 0, rw_until = rt + 12.0, rw_next = 0;
+            if (tvd_enabled())
+                g_tvd.hold(rw_car, now(), rw_until - now());
+            LOG("%s RETIRED CAR %d: watching it where it stopped for %.1f s", tstamp().c_str(), rw_car, rw_until - now());
+        }
+    }
+    if (rw_car >= 0 && (now() >= rw_until || (g_ret_garaged.load() >> rw_car & 1) || g_ret_t[rw_car].load() == 0)) {
+        LOG("%s RETIRED CAR %d: watching it ends (%s)", tstamp().c_str(), rw_car,
+            g_ret_t[rw_car].load() == 0 ? "restart" : now() >= rw_until ? "time up" : "it went to its garage");
+        rw_car = -1;
+        if (tvd_enabled())
+            g_tvd.resume();
+    }
+    if (rw_car >= 0 && following != rw_car && now() >= rw_next) {
+        if (rw_tries >= 3) {
+            LOG("%s RETIRED CAR %d: the camera left it again (now car %d): given up", tstamp().c_str(), rw_car, following);
+            rw_car = -1;
+            if (tvd_enabled())
+                g_tvd.resume();
+        } else {
+            rw_tries++;
+            rw_next = now() + 0.5;
+            auto r = swofty::spectator::follow(swofty::cars::live::Car(uint32_t(rw_car)));
+            LOG("%s RETIRED CAR %d: the camera moved to car %d, followed again (#%d) -> %s", tstamp().c_str(), rw_car, following, rw_tries,
+                swofty::result_name(r));
+            if (tvd_enabled())
+                g_tvd.hold(rw_car, now(), rw_until - now());
+            return;
+        }
+    }
     // the safety car came in: refresh the spectator HUD (see the comment at sc_seen)
     if (now() >= sc_next) {
         sc_next = now() + 1.0;
         bool any = false;
         for (uint32_t c = 0; c < 32 && !any; c++)
             any = is_safety_car(c);
-        if (sc_seen && !any && sc_bounce_at == 0) {
+        if (sc_seen && !any && sc_bounce_at == 0 && active) {
             sc_bounce_at = now() + 3.0;
             LOG("%s SAFETY CAR IN: the spectator HUD is refreshed in 3 s (off and on once)", tstamp().c_str());
         }
         sc_seen = any;
     }
+    if (sc_bounce_at && !active)
+        sc_bounce_at = 0;   // watching stopped meanwhile: nothing to refresh (it used to fire the moment you switched on again)
     if (sc_bounce_at && now() >= sc_bounce_at) {
         sc_bounce_at = 0;
         int st_t = g_session_type.load();
@@ -1685,7 +2132,8 @@ void tick()
             neg_first = 0;
     }
     bool stuck = neg_first && now() - neg_first > 12.0;
-    if ((following < 0 && now() - act_started > 3.0) || stuck) {
+    // (in qualifying and practice the director may have no car to follow for a long time: that is not the end of a session)
+    if (!g_tvd.non_race() && ((following < 0 && now() - act_started > 3.0) || stuck)) {
         if (lost_since == 0)
             lost_since = now();
         if (now() - lost_since > 3.0 || stuck) {
@@ -1701,7 +2149,7 @@ void tick()
     // seconds after spectating started), so the end-of-race detection above still sees "nobody followed" at the podium.
     bool dir_moved = false;
     if (tvd_enabled()) {
-        g_tvd.set_preset(std::string(std::string_view(tv_director)));
+        g_tvd.set_preset(std::string(dir_mode()));
         if (g_tvd_resume.exchange(false)) {
             g_tvd.resume();
             LOG("%s DIRECTOR: resumed from the web panel", tstamp().c_str());
@@ -1710,10 +2158,17 @@ void tick()
         for (const auto &l : g_tvd.take_logs())
             LOG("%s DIRECTOR %s", tstamp().c_str(), l.c_str());
         if (following >= 0 || now() - act_started < 6.0) {
-            auto pk = g_tvd.decide(now(), following, [&](int c) { return c != me && watchable(uint32_t(c)); });
+            // In practice and qualifying the game keeps the "pit lane" controller flag on every AI car, also out on track (2026-11-26 log:
+            // "0 showable", the director never cut): there the director's own UDP data (on track, flying lap) decides, not the flags.
+            bool nr = g_tvd.non_race();
+            auto pk = g_tvd.decide(now(), following, [&](int c) { return c != me && (nr ? !is_safety_car(uint32_t(c)) : watchable(uint32_t(c))); });
             if (pk.user_override)
                 LOG("%s DIRECTOR %s", tstamp().c_str(), pk.why.c_str());
-            if (pk.car >= 0) {
+            if (pk.car >= 0 && pk.car < 32 && (g_ret_garaged.load() >> pk.car & 1) && g_ret_t[pk.car].load() > 0) {
+                LOG("%s DIRECTOR -> car %d [%s] %s: skipped, the car is already in its garage", tstamp().c_str(), pk.car, tvd::kind_name(pk.kind),
+                    pk.why.c_str());
+                g_tvd.drop_shot();
+            } else if (pk.car >= 0) {
                 auto r = swofty::spectator::follow(swofty::cars::live::Car(uint32_t(pk.car)));
                 LOG("%s DIRECTOR -> car %d [%s] %s (was %d): follow -> %s", tstamp().c_str(), pk.car, tvd::kind_name(pk.kind), pk.why.c_str(), following,
                     swofty::result_name(r));
@@ -1729,7 +2184,7 @@ void tick()
     // must stay where the viewer put it
     int stype = g_session_type.load();
     bool race_like = stype < 0 || stype == 2 || stype == 3;
-    bool other_bad = race_like && now() - act_started > 3.0 && (following < 0 || (following != me && !car_racing(uint32_t(following)) && !is_safety_car(uint32_t(following))));
+    bool other_bad = race_like && now() - act_started > 3.0 && !(rw_car >= 0 && following == rw_car) && (following < 0 || (following != me && !car_racing(uint32_t(following)) && !is_safety_car(uint32_t(following))));
     if (leave_own_car && me >= 0 && (own_bad || other_bad) && now() - act_started > 1.0 && now() >= next_follow && !dir_moved) {
         next_follow = now() + (tries < 30 ? 2.0 : 10.0);
         tries++;
@@ -1792,6 +2247,24 @@ void tick()
     }
 }
 
+// The spectate key's action (also the island's Spectate switch).
+void toggle_spectate(const char *who)
+{
+    if (active || manual_on) {
+        manual_on = false;
+        user_off = true;
+        spectate_off("key");
+        if (kc_broken.load() && !kc_garaged.load())
+            kc_watch = 2;   // after a crash: the wreck is not sent to the garage now, and a flashback still undoes the crash
+    } else {
+        manual_on = true;
+        user_off = false;
+        race_over = false;
+    }
+    LOG("%s: spectate %s", who, manual_on ? "ON" : "OFF (stays off until you press the key again or the race restarts)");
+    toast(manual_on ? "SPECTATE ON" : "SPECTATE OFF", "WATCH THE WHOLE GRID");
+}
+
 void handle_key()
 {
     static int vk = 0;
@@ -1801,19 +2274,8 @@ void handle_key()
         vk = key_vk(hotkey);
     }
     bool down = vk && (GetAsyncKeyState(vk) & 0x8000) && game_in_front();
-    if (down && !key_was_down) {
-        if (active || manual_on) {
-            manual_on = false;
-            user_off = true;
-            spectate_off("key");
-        } else {
-            manual_on = true;
-            user_off = false;
-            race_over = false;
-        }
-        LOG("hotkey: spectate %s", manual_on ? "ON" : "OFF (stays off until you press the key again or the race restarts)");
-        toast(manual_on ? "SPECTATE ON" : "SPECTATE OFF", "WATCH THE WHOLE GRID");
-    }
+    if (down && !key_was_down)
+        toggle_spectate("hotkey");
     key_was_down = down;
 }
 
@@ -1832,6 +2294,9 @@ bool tick_busy()
 }
 
 #include "broadcast_panel.hpp"
+#include "racecontrol.hpp"
+#include "flashback.hpp"
+#include "island.hpp"
 
 void frame(double, void *)
 {
@@ -1843,6 +2308,9 @@ void frame(double, void *)
     {
         PerfScope pb(8);
         bp_frame();
+        isl_frame();
+        fb_tick(kc_garaged.load() || sg_parked.load());
+        rc_frame();
     }
     static double last_tick = 0;
     if (now() - last_tick < (tick_busy() ? 0.2 : 0.5))
@@ -1868,6 +2336,19 @@ SWOFTY_ON_LOAD
         CloseHandle(t);
     if (HANDLE t = CreateThread(nullptr, 0, bp_main, nullptr, 0, nullptr))
         CloseHandle(t);
+    if (HANDLE t = CreateThread(nullptr, 0, rc_main, nullptr, 0, nullptr))
+        CloseHandle(t);
+    if (HANDLE t = CreateThread(nullptr, 0, fb_find, nullptr, 0, nullptr))
+        CloseHandle(t);
+    lv_subscribe();
+    if (HANDLE t = CreateThread(nullptr, 0, lv_main, nullptr, 0, nullptr))
+        CloseHandle(t);
+    if (ov::available()) {
+        auto pr = ov::on_paint(isl_paint);
+        LOG("island overlay: %s (overlay v2 %s, v3 input %s)", ov::name(pr), ov::v2() ? "yes" : "no", ov::v3() ? "yes" : "no");
+    } else {
+        LOG("island overlay: Swofty's overlay is not available (feature off or old launcher)");
+    }
     if (keep_race)
         kc_find();
     hm_find();
@@ -1897,7 +2378,9 @@ SWOFTY_ON_LOAD
         auto r = swofty::events::on("session.start").after([](std::span<const std::byte>, const swofty::events::Context &ctx) {
             note_player(ctx, "session.start");
             g_tvd.reset();
+            g_dir_override = -1;   // the island's director choice was for the last session
             active = false;
+            g_watching = false;
             hud_keep = false;
             tries = 0;
             kc_broken = false;
@@ -1916,6 +2399,39 @@ SWOFTY_ON_LOAD
 SWOFTY_WRAP(Ne_Post_BusMessage, uint64_t, void *bus, void *msg)
 {
     uint64_t vt = 0;
+    // Your car retires in a race (the pause menu's Retire, or Terminal Damage's retirement after 10 s standing still): the game ends a
+    // single-player race when its last human retires (2026-11-21 log: "session end (NOT_IN_SESSION set)" right after the retirement).
+    // With "keep the race going" the request (MessageVehicleStatusRequest {vtable, 0, u8 vehicle, u8 status, u8 reason, u8 apply},
+    // status 7 = retired) is dropped for your car: you watch the rest and your car goes to its garage. Only in a race: in practice and
+    // qualifying the same button ends the session, and that stays.
+    if (keep_race && kc_status_vt && msg && mem_read(uintptr_t(msg), &vt, 8) && vt == kc_status_vt) {
+        uint32_t packed = 0;
+        mem_read(uintptr_t(msg) + 0x10, &packed, 4);
+        int veh = int(packed & 0xff), status = int((packed >> 8) & 0xff), reason = int((packed >> 16) & 0xff);
+        int st = g_session_type.load();
+        bool race = st == 2 || st == 3 || (st < 0 && bs.type >= 15 && bs.type <= 17);
+        if (status == 7 && race && !race_over && veh < 32) {
+            bool mine = veh == g_player.load();
+            if (!mine && g_player.load() < 0) {
+                auto c = swofty::cars::live::Car(uint32_t(veh)).control();
+                mine = c && c->mode == swofty::sessions::Control::human;
+            }
+            if (mine) {
+                if (!kc_broken.load())
+                    kc_crash_t = now();
+                if (!kc_broken.load() || kc_watch.load() != 1) {
+                    kc_watch = 1;   // you chose to retire: watching starts at once, the garage timer counts from now
+                    kc_since = now();
+                }
+                kc_vehicle = veh;
+                kc_broken = true;
+                kc_retired_now = true;
+                LOG("keep race: your car %d retired (status 7, reason %d): kept from ending the race, you watch and your car goes to its garage",
+                    veh, reason);
+                return 0;
+            }
+        }
+    }
     if (keep_race && kc_term_vt && msg && mem_read(uintptr_t(msg), &vt, 8) && vt == kc_term_vt) {
         uint8_t veh = 0xff;
         mem_read(uintptr_t(msg) + 0x10, &veh, 1);
@@ -1924,21 +2440,87 @@ SWOFTY_WRAP(Ne_Post_BusMessage, uint64_t, void *bus, void *msg)
             auto st = swofty::cars::live::Car(uint32_t(veh)).control();
             mine = (st && st->mode == swofty::sessions::Control::human) || int(veh) == g_player.load();
         }
+        // Terminal Damage loaded: it handles your crash (failure toast, limping, retire, garage), so the message goes on to it
+        static HMODULE td = nullptr;
+        static double td_look = -10;
+        if (!td && now() - td_look > 5.0) {
+            td_look = now();
+            td = GetModuleHandleW(L"terminal_damage_probe.dll");
+        }
+        // test option: the game's own crash screen comes up (its flashback works there, as in the base game: with the message dropped
+        // the game's damage monitor refuses a flashback for a terminally damaged car). A Retire on that screen posts status 7, which the
+        // retirement check above keeps from ending the race (to be confirmed in game).
+        if (mine && crash_screen && !td) {
+            static double said = -100;
+            if (now() - said > 10.0) {
+                said = now();
+                LOG("keep race: crash screen first (test option): the crash message of your car %d goes through, the game shows its crash screen", int(veh));
+            }
+            mine = false;
+        }
+        if (mine && td) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                LOG("keep race: Terminal Damage is loaded, the crash message of your car %d is left to it", int(veh));
+            }
+            mine = false;
+        }
         if (mine) {
             kc_vehicle = int(veh);
-            if (!kc_broken.exchange(true)) {
-                kc_since = now();
-                LOG("keep race: terminal damage message dropped for your car %d: the race goes on", int(veh));
+            if (!kc_broken.load()) {
+                kc_watch = 0;   // the crash tick decides when watching starts (crash_watch)
+                kc_crash_t = now();
             }
+            if (!kc_broken.exchange(true))
+                LOG("keep race: terminal damage message dropped for your car %d: the race goes on", int(veh));
             return 0;
         }
     }
     return orig(bus, msg);
 }
 
+// Race control: the safety car / VSC conditions' updates; while a call's window is open our condition passes (racecontrol.hpp).
+SWOFTY_WRAP(Sess_ScCond_HazardDetected_Update, void, void *self)
+{
+    orig(self);
+    rc_force_passed(0, self);
+}
+
+SWOFTY_WRAP(Sess_ScCond_TriggerVsc_Update, void, void *self)
+{
+    orig(self);
+    rc_force_passed(1, self);
+}
+
 SWOFTY_WRAP(Game_Pitlane_SetVehicleStatus, uint64_t, void *sys, uint64_t vehicle, uint64_t status)
 {
     kc_pit_system = sys;
+    // diagnostics (the garage call stopped working after the game update of 2026-11-16): the game's own calls, so the status number
+    // it uses for the garage on this build shows in the log. The first 60 calls, every call for your car, every status 9.
+    {
+        static int logged = 0;
+        if (logged < 400 && (logged < 60 || status == 9 || int(vehicle) == g_player.load() || int(vehicle) == kc_check_car)) {
+            logged++;
+            LOG("%s PIT CALL %s: vehicle %llu status %llu", tstamp().c_str(), kc_own_call ? "(ours)" : "(game)", (unsigned long long)vehicle,
+                (unsigned long long)status);
+        }
+    }
+    // 0.2.27: a retired AI car stays where it stopped for retired_stay seconds (from its retirement); the tick sends it to the garage then
+    if (!kc_own_call && status == 9 && vehicle < 32 && int(vehicle) != g_player.load() && !g_reset_req.load()) {
+        double rt = g_ret_t[vehicle].load(), stay = ret_stay_s();
+        if (rt > 0 && stay > 0 && now() - rt < stay) {
+            std::lock_guard<std::mutex> g(g_ret_mu);
+            if (g_ret_hold[vehicle].due == 0) {
+                g_ret_hold[vehicle] = {sys, rt + stay};
+                LOG("%s RETIRED CAR %d: the game's garage call (%.1f s after it retired) held back, it goes in %.1f s", tstamp().c_str(), int(vehicle),
+                    now() - rt, rt + stay - now());
+            }
+            return 0;
+        }
+    }
+    if (status == 9 && vehicle < 32)
+        g_ret_garaged.fetch_or(1u << vehicle);
     // a wreck that was sent to the garage stays there: the box-stop logic would otherwise release it again
     if (!kc_own_call && status != 9 && vehicle < 32 && !g_reset_req.load() &&
         ((kc_garaged.load() && int(vehicle) == kc_vehicle.load()) || (kc_parked.load() >> vehicle & 1)))

@@ -10,17 +10,27 @@ When you crash out, the game normally ends your race. This addon keeps the race 
 ## How to use it
 - **After a crash:** just keep the default settings. Your race goes on, the camera moves to a car that is still racing, and your wreck is moved into the garage after 6 seconds.
 - **By hand:** press **F4** to start or stop watching at any time. If you switch it off, it stays off across restarts, even while AI Drive drives, until you press F4 again or start a new session.
-- **Watch the whole race from the start:** turn on **"Garage start: park my car before the race"**. Your car goes to the garage while you are on the setup screens, and you watch from the start. Turn on **"park my teammate too"** for the second car (needs UDP, see below).
+- **Watch the whole race from the start:** turn on **"Garage start: park my car"**. Your car goes to the garage while you are on the setup screens, and you watch from the start. Turn on **"park my teammate too"** for the second car (needs UDP, see below).
 - **While AI Drive is driving:** with **"Watch: start by itself"** on, it switches to the broadcast camera by itself. Turn that off if you only want the AI to drive.
 
-## Settings
-- **Watch:** start by itself; move to a car that is still racing (races only: in practice and qualifying the camera stays where you put it, and the safety car is never picked); **automatic camera director** (new, see below).
-- **Keys:** the watch key (F4) and your own camera key, pressed once when watching stops so your camera comes back.
-- **After a crash:** keep the race going; put my wreck in the garage after 3, 6 or 10 seconds.
-- **Garage start:** park my car before the race; park my teammate too.
-- **Window:** keep the game running when you click another window.
-- **Look:** hide the game logo (applies the next time you press Play).
-- **Advanced** (in the launcher's Addons page): telemetry port, pass a copy to another program, detailed log.
+## Settings (tidied in 0.2.2: same settings, clearer names and order; your saved choices stay)
+- **Watch:** start by itself; leave a car that is out (races only, never the safety car); **automatic camera director** (Off, Broadcast, Top 10, Every action; see below).
+- **Island:** the overlay at the top (Off / Only while spectating, the default since 0.2.6 / Every race / Every race, no animation).
+- **Web panel:** live timing in your browser (Off / On / On and open the browser).
+- **Keys:** spectate on/off (F4), island menu (F; ignored if it is the same as the spectate key), your camera key (pressed once when watching stops so your own camera comes back).
+- **After a crash:** keep the race going; wreck to the garage after 3, 6 or 10 seconds.
+- **Garage start:** park my car; park my teammate too.
+- **Game:** keep running in the background; hide the logo while watching (applies the next time you press Play).
+- **Advanced** (hidden, in the launcher's Addons page): UDP telemetry port, web panel port, pass UDP to another program, detailed log.
+
+## Overlay island (new in 0.2.0, beta, not tested in the game yet)
+**Overlay island** (on by default; Off / On / On, no animation) is a bar at the top centre of the screen during a session: the flag (green, yellow, safety car, VSC, red flag), the lap, the car the camera follows, and the director state (AUTO, PAUSED, MANUAL, LIVE). It grows for a few seconds when something happens: an overtake in the top 10 or by the watched car, contact, a retirement, the fastest lap, the safety car / VSC / red flag, a penalty, lights out, the chequered flag.
+- **0.2.1:** the island sits lower (below the game's own notifications); the **menu key** ("Keys: island menu", default F2 since 0.2.2) opens and closes the menu with the mouse cursor shown, and shows the island again after **Hide island**; race control buttons need a second click within 3 seconds; smoother, lighter animation with a bar showing how long a news item stays.
+- **Press the island menu key (default F since 0.2.4)** to open the menu with the mouse cursor: spectate on/off, the camera director (Off, Broadcast, Top 10, Action; for this session), the camera type (TV pod / Broadcast), previous / next car, and **race control: SAFETY CAR, VSC, RED FLAG**. The key again, Esc, Close or a click outside closes it and gives the mouse back. Hovering the island does nothing (since 0.2.4).
+- **Smarter news (0.2.5):** a pass is news only when it sticks (checked 2.5 s later) and matters: NEW LEADER (P1), PODIUM FIGHT (P2-P3), INTO THE POINTS (P10), FIGHTS BACK (retakes a place lost in the last 40 s), ON THE MOVE (3 passes in 2 min), and the watched car's passes. Other top-10 passes: one every 15 s, none on lap 1; the same pair once a minute. Contact: top 10 or the watched car, the same pair once in 30 s, one every 8 s. The queue is ranked (big news first; small news dropped after waiting 6 s).
+- **Watch the news (0.2.5):** when the island shows news with a car (overtake, contact, penalty, retirement, fastest lap), the news key ("Keys: watch the island's news", default H) moves the camera to that car; it still works 1.5 s after the news has gone. Spectating is switched on first if it is off, and the director pauses 60 s like after any manual change.
+- **Race control** uses the game's own safety-car logic (the method of the Canned addon), so the game's limits still apply (a safety car may not come out if the race already had its maximum). The red flag also upgrades a running safety car or VSC. If Canned is installed too, whichever addon calls first owns that call; the other one says it cannot.
+- Needs the game's UDP telemetry on for names, laps and news (like the web panel) and Swofty's overlay (launcher 1.8.36 or newer).
 
 ## Web panel (new in 0.1.0, beta)
 **Web panel** (off by default) is a web page on your own PC with the live race, like a timing screen. Turn it on in the addon settings (**On**, or **On, open my browser when it starts**), then open `http://127.0.0.1:8765/` in a browser. The address is also copied to the clipboard each time the panel starts. It needs the game's UDP telemetry on (see below); without it the page says what is missing.
@@ -45,7 +55,7 @@ The automatic camera director (same setting) now also works in **qualifying and 
 A perf report of 0.1.6 showed this addon using about 10% of a CPU core (ticks of 11-60 ms). The cause was the game call that reads a car's controller flags (about 2.5 ms each), asked many times per tick. 0.1.8 reads the flags of your car about once a second and of the other cars one at a time (a car's flags can be a few seconds old), and the web panel page is built on its own thread, not the game's. The log line `PERF last 60 s` now also shows the web panel hook, the number and cost of the car flag reads, and the page builds.
 
 ## Automatic camera director (new in 0.0.39, not tested in the game yet)
-**Watch: automatic camera director: Broadcast (TV style)** switches the camera by itself while you watch, like a TV director. It only picks who to show; it never moves the camera itself. It works in **races only** and does nothing before the lights go out.
+**Watch: automatic camera director: Broadcast** switches the camera by itself while you watch, like a TV director. It only picks who to show; it never moves the camera itself. It works in **races only** and does nothing before the lights go out.
 - **Crashes and retirements** (and a car stopped on the track): it cuts to the car after about 2 seconds, even in the middle of another shot.
 - **Overtakes:** shows the car that made the pass for about 10 seconds. A pass is only shown if the current shot is about to end.
 - **Pit stops:** the stops of the top six cars cut away from a fight. The other cars' stops only show when nothing else is going on.

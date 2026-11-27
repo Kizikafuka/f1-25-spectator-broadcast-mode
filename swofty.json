@@ -2,9 +2,9 @@
   "schema_version": 1,
   "id": "kizi.spectator-hud",
   "name": "Spectator/Broadcast Mode",
-  "version": "0.1.11",
+  "version": "1.0.0",
   "author": "Kizi & RK",
-  "description": "Beta. After you crash the race keeps going and you watch it with the broadcast camera. Can also park you and your teammate in the garage. Idea: Terminal Damage by nyannoying.",
+  "description": "After you crash the race keeps going and you watch it with the broadcast camera. Can also park you and your teammate in the garage. Idea: Terminal Damage by nyannoying.",
   "license": "MIT",
   "repository": "https://github.com/Kizikafuka/f1-25-spectator-broadcast-mode",
   "icon": "icon.png",
@@ -14,7 +14,7 @@
   ],
   "compat": {
     "game": "f1_25",
-    "launcher": ">=1.8.19",
+    "launcher": ">=1.10.18",
     "game_builds": [
       ">=25251167"
     ]
@@ -30,15 +30,15 @@
       "id": "auto_on",
       "type": "toggle",
       "label": "Watch: start by itself",
-      "description": "Switches to the broadcast camera by itself when your car is out, or while AI Drive is driving. Turn it off if you only want the AI to drive.",
+      "description": "Switches to the broadcast camera when your car is out or AI Drive is driving. Off: only your spectate key does.",
       "default": true,
       "binds": "native"
     },
     {
       "id": "leave_own_car",
       "type": "toggle",
-      "label": "Watch: move to a car that is still racing",
-      "description": "If the camera is on your wreck, or on a car that retires, it moves to a car that is still racing. Races only; never the safety car.",
+      "label": "Watch: leave a car that is out",
+      "description": "If the camera is on your wreck or a retired car, it moves to a car that is still racing. Races only, never the safety car.",
       "default": true,
       "binds": "native"
     },
@@ -46,7 +46,7 @@
       "id": "tv_director",
       "type": "choice",
       "label": "Watch: automatic camera director",
-      "description": "Switches the camera by itself like a TV director: crashes, passes, pit stops, battles, start, last lap, winner. In qualifying: flying laps and purple sectors. Top 10 skips action outside the first 10. Needs the game's UDP telemetry on.",
+      "description": "Picks who to watch like a TV director: crashes, fights, passes, pit stops, start and finish; flying laps, purple sectors and the drop zone in practice and qualifying. Needs UDP telemetry.",
       "values": [
         {
           "value": "off",
@@ -69,10 +69,80 @@
       "binds": "native"
     },
     {
+      "id": "island",
+      "type": "choice",
+      "label": "Island: overlay at the top",
+      "description": "A small animated bar below the game's notifications: race state, the watched car, news. By default only while you spectate. Press the island menu key for spectate, director, camera and race control.",
+      "values": [
+        {
+          "value": "off",
+          "label": "Off"
+        },
+        {
+          "value": "on",
+          "label": "Only while spectating"
+        },
+        {
+          "value": "always",
+          "label": "Every race (also while you drive)"
+        },
+        {
+          "value": "reduced",
+          "label": "Every race, no animation"
+        }
+      ],
+      "default": "on",
+      "binds": "native"
+    },
+    {
+      "id": "island_style",
+      "type": "choice",
+      "label": "Island: style",
+      "description": "Full: the bar at the top with race state and news. Minimal: only the news, as a card at the bottom left. Auto: Minimal while F1 Broadcast Overlay is installed.",
+      "values": [
+        {
+          "value": "auto",
+          "label": "Auto"
+        },
+        {
+          "value": "full",
+          "label": "Full"
+        },
+        {
+          "value": "minimal",
+          "label": "Minimal"
+        }
+      ],
+      "default": "auto",
+      "binds": "native"
+    },
+    {
+      "id": "island_close",
+      "type": "choice",
+      "label": "Island: closing-in news",
+      "description": "News when a car closes in on the one ahead lap after lap, and when it gets within 1 s: for the top 5, the top 10, or off.",
+      "values": [
+        {
+          "value": "5",
+          "label": "Top 5"
+        },
+        {
+          "value": "10",
+          "label": "Top 10"
+        },
+        {
+          "value": "off",
+          "label": "Off"
+        }
+      ],
+      "default": "5",
+      "binds": "native"
+    },
+    {
       "id": "panel_mode",
       "type": "choice",
-      "label": "Web panel (live timing, click to watch)",
-      "description": "A web page on this PC (http://127.0.0.1:8765/, the address is copied to the clipboard) with live timing, telemetry and camera control. Needs the game's UDP telemetry on. Races only.",
+      "label": "Web panel: live timing in your browser",
+      "description": "Live timing, telemetry and click-to-watch at http://127.0.0.1:8765/ (the address is copied to the clipboard). Needs UDP telemetry.",
       "values": [
         {
           "value": "off",
@@ -91,25 +161,10 @@
       "binds": "native"
     },
     {
-      "id": "panel_port",
-      "type": "choice",
-      "label": "Advanced: web panel port",
-      "description": "The port of the web panel on this PC. Change it only if 8765 is busy.",
-      "values": [
-        "8765",
-        "8766",
-        "8767",
-        "8080"
-      ],
-      "default": "8765",
-      "binds": "native",
-      "hidden": true
-    },
-    {
       "id": "hotkey",
       "type": "choice",
-      "label": "Keys: watch on/off key",
-      "description": "Turns the broadcast camera on and off by hand (default F4). It only works while the game window is in front.",
+      "label": "Keys: spectate on/off",
+      "description": "Turns watching on and off by hand. Works while the game window is in front.",
       "values": [
         "none",
         "F3",
@@ -123,10 +178,53 @@
       "binds": "native"
     },
     {
+      "id": "island_key",
+      "type": "choice",
+      "label": "Keys: island menu",
+      "description": "Shows the mouse cursor and the island's menu; press it again to close. Also brings the island back after Hide. Ignored if it is the same as the spectate key.",
+      "values": [
+        "F",
+        "G",
+        "H",
+        "J",
+        "K",
+        "F2",
+        "F3",
+        "F5",
+        "F7",
+        "F9",
+        "F10",
+        "F11",
+        "F12",
+        "none"
+      ],
+      "default": "F",
+      "binds": "native"
+    },
+    {
+      "id": "news_key",
+      "type": "choice",
+      "label": "Keys: watch the island's news",
+      "description": "When the island shows news with a car (an overtake, contact, a penalty, a retirement, the fastest lap), this key moves the camera to that car. Ignored if it is the same as another key.",
+      "values": [
+        "H",
+        "G",
+        "J",
+        "K",
+        "F3",
+        "F5",
+        "F7",
+        "F9",
+        "none"
+      ],
+      "default": "H",
+      "binds": "native"
+    },
+    {
       "id": "camera_key",
       "type": "choice",
       "label": "Keys: your camera key",
-      "description": "Pressed once when watching stops, so your own camera comes back. Set it to the key you use to change camera in the game.",
+      "description": "Pressed once when watching stops, so your own camera comes back. Set it to the key you change camera with.",
       "values": [
         "C",
         "V",
@@ -142,15 +240,49 @@
       "id": "keep_race",
       "type": "toggle",
       "label": "After a crash: keep the race going",
-      "description": "When your car is destroyed the game normally ends your race. On: the race goes on and you watch the rest.",
+      "description": "When your car is destroyed, or you retire in a race, the race goes on and you watch the rest, instead of the game ending it. With Terminal Damage installed, it handles the crash itself.",
       "default": true,
+      "binds": "native"
+    },
+    {
+      "id": "crash_watch",
+      "type": "choice",
+      "label": "After a crash: start watching",
+      "description": "When watching starts after your car is wrecked. A wait, or only your spectate key, leaves time for a flashback: rewind and you race on. With Terminal Damage it decides instead.",
+      "values": [
+        {
+          "value": "now",
+          "label": "At once"
+        },
+        {
+          "value": "10",
+          "label": "After 10 s (time for a flashback)"
+        },
+        {
+          "value": "20",
+          "label": "After 20 s"
+        },
+        {
+          "value": "key",
+          "label": "Only when I press the spectate key"
+        }
+      ],
+      "default": "now",
+      "binds": "native"
+    },
+    {
+      "id": "crash_screen",
+      "type": "toggle",
+      "label": "After a crash: game's crash screen first (test)",
+      "description": "Test: after a crash the game's own crash screen comes up, so its flashback works as in the base game. Retire there should keep the race going.",
+      "default": false,
       "binds": "native"
     },
     {
       "id": "garage_after",
       "type": "choice",
-      "label": "After a crash: put my wreck in the garage",
-      "description": "The wrecked car is moved into its garage after this many seconds and stays there until a restart. Needs \"keep the race going\".",
+      "label": "After a crash: wreck to the garage",
+      "description": "Moves the wreck into its garage this many seconds after watching starts; it stays there until a restart. Needs 'keep the race going'.",
       "values": [
         {
           "value": "off",
@@ -175,40 +307,88 @@
     {
       "id": "start_garage",
       "type": "toggle",
-      "label": "Garage start: park my car before the race",
-      "description": "Your car goes to the garage while you are on the setup and strategy screens, and you watch the whole race. For a spectator team.",
+      "label": "Garage start: park my car",
+      "description": "Your car goes to the garage before the start and you watch the whole race, for a spectator team.",
       "default": false,
+      "binds": "native"
+    },
+    {
+      "id": "retired_stay",
+      "type": "choice",
+      "label": "Retired AI cars: stay on track",
+      "description": "A retired AI car stays where it stopped this long before the game moves it to its garage, so you can see it. The camera stays on it for up to 12 s.",
+      "values": [
+        {
+          "value": "off",
+          "label": "Game default"
+        },
+        {
+          "value": "10",
+          "label": "10 s"
+        },
+        {
+          "value": "20",
+          "label": "20 s"
+        },
+        {
+          "value": "30",
+          "label": "30 s"
+        }
+      ],
+      "default": "20",
       "binds": "native"
     },
     {
       "id": "park_teammate",
       "type": "toggle",
       "label": "Garage start: park my teammate too",
-      "description": "Also puts your teammate in the garage. Needs \"park my car\" and the game's UDP telemetry (see the description).",
+      "description": "Also puts your teammate in the garage. Needs 'park my car' and UDP telemetry.",
       "default": true,
       "binds": "native"
     },
     {
       "id": "bg_run",
       "type": "toggle",
-      "label": "Window: keep the game running in the background",
-      "description": "The game keeps running and playing sound when you click another window, instead of pausing.",
+      "label": "Game: keep running in the background",
+      "description": "The game keeps running with sound when you click another window (the web panel, for example) instead of pausing.",
       "default": true,
       "binds": "native"
     },
     {
       "id": "hide_2026_logo",
       "type": "toggle",
-      "label": "Look: hide the game logo",
-      "description": "Hides the F1 logo in the corner of the spectator screen. A change applies the next time you press Play.",
+      "label": "Game: hide the logo while watching",
+      "description": "Hides the F1 logo in the corner of the spectator screen. Applies the next time you press Play.",
       "default": true,
       "binds": "db"
     },
     {
+      "id": "spect_hud",
+      "type": "choice",
+      "label": "Game: its own broadcast HUD while watching",
+      "description": "The game's spectator tower and cards while you watch. Auto hides them when Swofty's F1 Broadcast Overlay is installed, so its graphics show alone.",
+      "values": [
+        {
+          "value": "auto",
+          "label": "Auto"
+        },
+        {
+          "value": "show",
+          "label": "Show"
+        },
+        {
+          "value": "hide",
+          "label": "Hide"
+        }
+      ],
+      "default": "auto",
+      "binds": "native"
+    },
+    {
       "id": "udp_port",
       "type": "choice",
-      "label": "Advanced: telemetry port",
-      "description": "The UDP port the game sends its telemetry to (Settings > Telemetry). Only used for \"park my teammate too\".",
+      "label": "Advanced: UDP telemetry port",
+      "description": "Only when Swofty's live state is not there (older launcher): the port the game sends its UDP telemetry to. Normally the addon reads the data inside the game, no port.",
       "values": [
         "20777",
         "20778",
@@ -219,10 +399,25 @@
       "hidden": true
     },
     {
+      "id": "panel_port",
+      "type": "choice",
+      "label": "Advanced: web panel port",
+      "description": "The port of the web panel on this PC. Change it only if 8765 is busy.",
+      "values": [
+        "8765",
+        "8766",
+        "8767",
+        "8080"
+      ],
+      "default": "8765",
+      "binds": "native",
+      "hidden": true
+    },
+    {
       "id": "udp_forward",
       "type": "choice",
-      "label": "Advanced: pass a copy to another program",
-      "description": "The game sends telemetry to one port only. To use another tool at the same time, set its port to this value.",
+      "label": "Advanced: pass UDP to another program",
+      "description": "The game sends telemetry to one port only. To use another tool at the same time, set that tool's port to this value.",
       "values": [
         "off",
         "20778",
@@ -236,8 +431,17 @@
       "id": "debug_log",
       "type": "toggle",
       "label": "Advanced: detailed log",
-      "description": "Extra lines in the log for bug reports. Turn off if the game stutters.",
+      "description": "Extra lines in the log for bug reports. Turn it off if the game stutters.",
       "default": true,
+      "binds": "native",
+      "hidden": true
+    },
+    {
+      "id": "fb_parked",
+      "type": "toggle",
+      "label": "Advanced: instant replay while my car is parked (test)",
+      "description": "Test: lets the game open its instant replay while this addon has your car parked in its garage, to watch again. The flashback itself stays off. May not work; turn it off then.",
+      "default": false,
       "binds": "native",
       "hidden": true
     }
@@ -252,5 +456,9 @@
       "erp/hide_live_feed_logo.json"
     ]
   },
-  "homepage": "https://github.com/Kizikafuka/f1-25-spectator-broadcast-mode"
+  "homepage": "https://github.com/Kizikafuka/f1-25-spectator-broadcast-mode",
+  "experimental_features": [
+    "overlay",
+    "telemetry"
+  ]
 }

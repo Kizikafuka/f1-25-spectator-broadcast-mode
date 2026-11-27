@@ -62,7 +62,7 @@ double bp_secs(float t)
 // AI Drive web panel (checked on live data there); tyre temperatures and fuel laps use the standard F1 UDP offsets (not checked).
 struct BpU {
     char name[33];
-    uint8_t team, pos, lap, pit, sector, drv, res, cmp;
+    uint8_t team, pos, lap, pit, sector, drv, res, cmp, grid, inv;
     uint8_t raw[60];   // the participants entry as received (for the log when a car has no name)
     uint32_t last, cur, best, gap, lead;
     float dist, thr, brk, steer, fuel_laps;
@@ -73,7 +73,7 @@ struct BpU {
 };
 struct BpS {
     bool ok;
-    uint8_t weather, type, laps, track, sc, nz;
+    uint8_t weather, type, laps, track, sc, nz, paused;
     int8_t ttemp, atemp;
     uint16_t left, len;   // len = track length in metres
     float zs[21];         // marshal zone starts (fraction of the lap)
@@ -86,14 +86,16 @@ struct BpE {
     double t;
     char k[5];
     uint8_t a, b;
+    uint8_t c = 255, d = 255;   // PENA: penalty type, time (s)
+    float f = 0;                // FTLP: the lap time (s)
 };
 std::vector<BpE> be;
 unsigned be_next = 1;
 
 // bu_mu must be held
-void bp_event(const char *k, int a, int b)
+void bp_event(const char *k, int a, int b, int c = 255, int d = 255, float f = 0)
 {
-    BpE e{be_next++, now(), {}, uint8_t(a), uint8_t(b)};
+    BpE e{be_next++, now(), {}, uint8_t(a), uint8_t(b), uint8_t(c), uint8_t(d), f};
     std::snprintf(e.k, sizeof e.k, "%s", k);
     be.push_back(e);
     if (be.size() > 60)
@@ -158,6 +160,8 @@ void bp_packet(const uint8_t *d, int n)
             c.sector = e[36];
             c.drv = e[44];
             c.res = e[45];
+            c.grid = e[43];
+            c.inv = e[37];   // the current lap is invalid (track limits)
             if (c.last > 0 && (c.best == 0 || c.last < c.best))
                 c.best = c.last;
         }
@@ -195,6 +199,7 @@ void bp_packet(const uint8_t *d, int n)
         bs.track = p[7];
         bs.left = bp_u16(p + 9);
         bs.sc = p[124];   // 0 none, 1 safety car, 2 virtual, 3 formation lap
+        bs.paused = p[14];
         bs.len = bp_u16(p + 4);
         bs.nz = std::min<uint8_t>(p[18], 21);
         for (int k = 0; k < bs.nz; k++) {
@@ -203,7 +208,7 @@ void bp_packet(const uint8_t *d, int n)
         }
     } else if (id == 3 && n >= 34) {
         char code[5] = {char(d[29]), char(d[30]), char(d[31]), char(d[32]), 0};
-        static const char *keep[] = {"OVTK", "COLL", "RTMT", "FTLP", "SCAR", "FLBK", "CHQF", "LGOT", "PENA", "DTSV", "SGSV"};
+        static const char *keep[] = {"OVTK", "COLL", "RTMT", "FTLP", "SCAR", "FLBK", "CHQF", "LGOT", "PENA", "DTSV", "SGSV", "RDFL"};
         for (const char *k : keep)
             if (!std::strcmp(code, k)) {
                 int a = d[33], b = n > 34 ? d[34] : 255;
@@ -211,7 +216,10 @@ void bp_packet(const uint8_t *d, int n)
                     a = d[35];   // penalty: type, infringement, then the car
                 if (!std::strcmp(code, "FTLP") || !std::strcmp(code, "RTMT"))
                     b = 255;
-                bp_event(code, a, b);
+                // PENA {type, infringement, car, other car, time, lap, places}; FTLP {car, lap time float}
+                int pc = !std::strcmp(code, "PENA") ? d[33] : 255, pd = !std::strcmp(code, "PENA") && n > 37 ? d[37] : 255;
+                float lt = !std::strcmp(code, "FTLP") && n >= 38 ? bp_f(d + 34) : 0.0f;
+                bp_event(code, a, b, pc, pd, lt);
                 break;
             }
     }
